@@ -6,7 +6,7 @@
 <title>狂扁好友</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bungee&family=Nunito:wght@600;800&family=ZCOOL+KuaiLe&display=swap" rel="stylesheet">
-<script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<script src="mqtt.min.js"></script>
 <style>
 /* VOICE: loud Saturday-cartoon fun between two friends
    IDEA: an arcade cabinet parked on a suburban street during a dusk block party
@@ -431,65 +431,47 @@ const others=()=>(R?R.peers():[]).filter(p=>!p.sameTab&&p.kind==='viewer');
 const byRole=r=>others().filter(p=>p.presence&&p.presence.role===r).sort((a,b)=>a.peer<b.peer?-1:1)[0];
 const myPeer=()=>{const m=(R?R.peers():[]).find(p=>p.sameTab);return m?m.peer:''};
 
-/* PeerJS room: same small interface the game used before (join, presence, peers, onPeers, leave).
-   The first player in a match owns the hub id; everyone else connects to the hub, which relays presence. */
-function peerRoom(){
- const PRE='kbhy-brawl-';
+/* Online room over public MQTT relays (WebSocket on the web's secure port style, no accounts, no direct peer links needed).
+   Same small interface the game used before: join, presence, peers, onPeers, leave.
+   Every player publishes their full presence; messages go through two relays at once and are de-duplicated. */
+function relayRoom(){
+ const BROKERS=window.__BROKERS||['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt'];
  const rid=()=>Math.random().toString(36).slice(2,10);
  return{join:name=>new Promise((resolve,reject)=>{
-  const hubId=PRE+name,mineId=PRE+name+'-'+rid();
-  let peer=null,isHub=false,dead=false,seq=0,mine={},hub=null,hubSeen=0,retry=0,settled=false;
-  const conns=new Map(),pres=new Map(),seen=new Map(),subs=new Set();
+  const base='kbhy-brawl/v2/'+name+'/',id=rid()+rid().slice(0,4);
+  let dead=false,seq=0,mine={},settled=false;
+  const pres=new Map(),seen=new Map(),heard=new Map(),subs=new Set();
   const notify=()=>{for(const f of subs){try{f()}catch(e){}}};
-  const send=(c,m)=>{try{if(c&&c.open)c.send(m)}catch(e){}};
-  const bcast=(m,skip)=>{for(const[id,c]of conns)if(id!==skip)send(c,m)};
-  const myId=()=>peer&&peer.id||'';
-  const ok=()=>{if(!settled){settled=true;clearTimeout(to);resolve(api)}};
-  const fail=c=>{if(!settled){settled=true;clearTimeout(to);try{peer&&peer.destroy()}catch(e){}reject({code:c})}};
-  const to=setTimeout(()=>fail('timeout'),15000);
-  const got=(id,q,p)=>{if(id===myId())return false;if(q<=(seen.get(id)||0))return false;seen.set(id,q);pres.set(id,p);notify();return true};
-  const drop=id=>{const c=conns.get(id);conns.delete(id);try{c&&c.close()}catch(e){}if(pres.delete(id)){seen.delete(id);notify()}if(isHub)bcast({t:'x',id})};
-  function asHub(){isHub=true;peer.on('connection',c=>{c.on('open',()=>{conns.set(c.peer,c);c.last=performance.now();
-     const list=[[myId(),seq,mine]];for(const[id,p]of pres)list.push([id,seen.get(id)||0,p]);send(c,{t:'all',list})});
-    c.on('data',m=>{c.last=performance.now();if(!m||typeof m!=='object')return;
-     if(m.t==='p'&&m.p&&typeof m.p==='object'){if(got(c.peer,m.q|0,m.p))bcast({t:'p',id:c.peer,q:m.q|0,p:m.p},c.peer)}});
-    c.on('close',()=>drop(c.peer));c.on('error',()=>{})});ok()}
-  function asSpoke(){isHub=false;hub=peer.connect(hubId,{serialization:'json'});
-   hub.on('open',()=>{hubSeen=performance.now();retry=0;send(hub,{t:'p',q:seq,p:mine});ok()});
-   hub.on('data',m=>{hubSeen=performance.now();if(!m||typeof m!=='object')return;
-    if(m.t==='all'&&Array.isArray(m.list)){for(const e of m.list)if(Array.isArray(e)&&e[2]&&typeof e[2]==='object')got(String(e[0]),e[1]|0,e[2])}
-    else if(m.t==='p'&&m.p&&typeof m.p==='object')got(String(m.id),m.q|0,m.p)
-    else if(m.t==='x'&&pres.delete(String(m.id))){seen.delete(String(m.id));notify()}});
-   hub.on('close',()=>lostHub());hub.on('error',()=>{})}
-  function lostHub(){if(dead||!hub)return;hub=null;pres.clear();seen.clear();notify();
-   try{peer.destroy()}catch(e){}peer=null;setTimeout(()=>{if(!dead)start(hubId)},600+Math.random()*900)}
-  function start(id){if(dead)return;
-   peer=new Peer(id,Object.assign({debug:0},window.__PEER_OPTS||{}));
-   peer.on('open',()=>{if(id===hubId)asHub();else asSpoke()});
-   peer.on('error',e=>{const ty=e&&e.type;
-    if(ty==='unavailable-id'&&id===hubId){try{peer.destroy()}catch(x){}peer=null;start(mineId)}
-    else if(ty==='peer-unavailable'&&id!==hubId){hub=null;try{peer.destroy()}catch(x){}peer=null;
-     if(++retry>8)return fail('unavailable');setTimeout(()=>start(hubId),900+Math.random()*800)}
-    else if(ty==='network'||ty==='server-error'||ty==='socket-error'||ty==='browser-incompatible'){if(!settled)fail(ty)}});
-   peer.on('disconnected',()=>{try{if(!dead&&peer&&!peer.destroyed)peer.reconnect()}catch(x){}})}
-  const beat=setInterval(()=>{if(dead)return;const now=performance.now();
-   if(isHub){for(const[id,c]of conns)if(now-c.last>7000)drop(id);bcast({t:'h'})}
-   else if(hub&&hub.open){send(hub,{t:'p',q:++seq,p:mine});if(now-hubSeen>7000){const h=hub;lostHub();try{h.close()}catch(e){}}}},1000);
+  const pubTo=c=>{try{if(c.ready&&c.connected)c.publish(base+'p/'+id,JSON.stringify({q:seq,p:mine}),{qos:0})}catch(e){}};
+  const pubAll=()=>{for(const c of clients)pubTo(c)};
+  const drop=pid=>{heard.delete(pid);seen.delete(pid);if(pres.delete(pid))notify()};
+  const to=setTimeout(()=>{if(!settled){settled=true;api.leave();reject({code:'no-relay'})}},14000);
+  const clients=BROKERS.map(url=>{let c;try{c=mqtt.connect(url,{clientId:'kb_'+id+'_'+rid(),clean:true,keepalive:20,reconnectPeriod:2500,connectTimeout:9000,
+     will:{topic:base+'x/'+id,payload:'1',qos:0,retain:false}})}catch(e){return{end(){},connected:false}}
+   c.on('connect',()=>{c.subscribe([base+'p/+',base+'x/+'],{qos:0},err=>{if(err||dead)return;c.ready=true;pubTo(c);
+    if(!settled){settled=true;clearTimeout(to);resolve(api)}})});
+   c.on('message',(t,buf)=>{if(dead||!t.startsWith(base))return;const rest=t.slice(base.length),k=rest.slice(0,2),pid=rest.slice(2);if(!pid||pid===id)return;
+    if(k==='x/'){drop(pid);return}if(k!=='p/')return;
+    let m;try{m=JSON.parse(buf.toString())}catch(e){return}if(!m||typeof m!=='object'||!m.p||typeof m.p!=='object')return;
+    const q=+m.q||0;heard.set(pid,performance.now());if(q<=(seen.get(pid)||0))return;seen.set(pid,q);pres.set(pid,m.p);notify()});
+   c.on('error',()=>{});return c});
+  const beat=setInterval(()=>{if(dead)return;const now=performance.now();seq++;pubAll();for(const[pid,t]of heard)if(now-t>6000)drop(pid)},1000);
   const api={
-   presence(part){if(dead)return Promise.resolve();Object.assign(mine,part||{});seq++;
-    if(isHub)bcast({t:'p',id:myId(),q:seq,p:mine});else send(hub,{t:'p',q:seq,p:mine});return Promise.resolve()},
-   peers(){const a=[{peer:myId(),sameTab:true,kind:'viewer',presence:mine}];for(const[id,p]of pres)a.push({peer:id,sameTab:false,kind:'viewer',presence:p});return a},
+   presence(part){if(dead)return Promise.resolve();Object.assign(mine,part||{});seq++;pubAll();return Promise.resolve()},
+   peers(){const a=[{peer:id,sameTab:true,kind:'viewer',presence:mine}];for(const[pid,p]of pres)a.push({peer:pid,sameTab:false,kind:'viewer',presence:p});return a},
    onPeers(f){subs.add(f);return()=>subs.delete(f)},
-   leave(){dead=true;clearInterval(beat);subs.clear();for(const c of conns.values()){try{c.close()}catch(e){}}try{hub&&hub.close()}catch(e){}try{peer&&peer.destroy()}catch(e){}return Promise.resolve()}};
-  start(hubId)})}}
-(async()=>{await 0;try{if(window.Peer)room=peerRoom()}catch(e){room=null}
+   online(){return clients.some(c=>c.connected)},
+   leave(){if(dead)return Promise.resolve();dead=true;clearInterval(beat);clearTimeout(to);subs.clear();
+    for(const c of clients){try{if(c.connected)c.publish(base+'x/'+id,'1',{qos:0})}catch(e){}try{c.end(false)}catch(e){}}return Promise.resolve()}};
+  })}}
+(async()=>{await 0;try{if(window.mqtt)room=relayRoom()}catch(e){room=null}
  netNote=room?'':'Online play could not load. Check your internet connection and reload. Same-keyboard play works anywhere.';
  const m=/^fight-([a-z0-9]{6})$/.exec(location.hash.slice(1));if(m&&room&&G.mode==='menu')goOnline(m[1],false);else curScreen=null})();
 addEventListener('hashchange',()=>{const m=/^fight-([a-z0-9]{6})$/.exec(location.hash.slice(1));if(m&&room&&G.mode==='menu')goOnline(m[1],false)});
 function newCode(){const a='abcdefghjkmnpqrstuvwxyz23456789';let s='';for(let i=0;i<6;i++)s+=a[Math.floor(Math.random()*a.length)];return s}
 async function goOnline(c,creator){
  if(!room)return;code=c;G.mode='wait';G.banner='';try{location.hash='fight-'+c}catch(e){}
- try{R=await room.join('fight-'+c)}catch(e){R=null;G.mode='menu';G.banner='Could not join that match ('+((e&&e.code)||'error')+').';curScreen=null;return}
+ try{R=await room.join('fight-'+c)}catch(e){R=null;G.mode='menu';G.banner=(e&&e.code)==='no-relay'?'Could not reach the game server. Check your internet, or try switching between Wi-Fi and mobile data, then try again.':'Could not join that match ('+((e&&e.code)||'error')+'). Try again.';curScreen=null;return}
  R.onPeers(()=>{lobbyDirty=true},()=>{});
  if(creator)becomeRole('host');else setTimeout(()=>{if(G.mode==='wait')decideRole()},1800)}
 function decideRole(){if(!R)return;const h=byRole('host'),gu=byRole('guest');becomeRole(!h?'host':!gu?'guest':'spec')}
@@ -515,7 +497,7 @@ function hostLobby(){const gp=byRole('guest');G.F[0].ch=me.ch;G.looks[0]=me.lk;
 function netTick(){if(!R||!me.role)return;const now=performance.now();
  if(me.role==='host'){const oh=byRole('host');if(oh&&oh.peer<myPeer()&&G.ph==='lobby'){me.role=null;decideRole();return}
   if(byRole('guest'))lastGuestSeen=now;else if(PLAY.includes(G.ph)&&G.ph!=='mend'&&now-lastGuestSeen>3000){G.ph='lobby';G.banner='Your friend left the match.'}}
- else{if(byRole('host'))lastHostSeen=now;else if(now-lastHostSeen>3500){me.role=null;decideRole();return}
+ else{if(byRole('host'))lastHostSeen=now;else if(now-lastHostSeen>3500){if(PLAY.includes(GV.ph))G.banner=R.online&&!R.online()?'Lost connection to the game server. Check your internet.':'Your friend left the match.';me.role=null;decideRole();return}
   if(me.role==='guest'){const og=byRole('guest');if(og&&og.peer<myPeer())becomeRole('spec')}
   else if(me.role==='spec'&&!byRole('guest')&&GV.ph==='lobby')becomeRole('guest')}
  lobbyDirty=true}
