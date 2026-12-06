@@ -443,25 +443,49 @@ function relayRoom(){
   const pres=new Map(),seen=new Map(),heard=new Map(),subs=new Set();
   const notify=()=>{for(const f of subs){try{f()}catch(e){}}};
   const pubTo=c=>{try{if(c.ready&&c.connected)c.publish(base+'p/'+id,JSON.stringify({q:seq,p:mine}),{qos:0})}catch(e){}};
-  const pubAll=()=>{for(const c of clients)pubTo(c)};
-  const drop=pid=>{heard.delete(pid);seen.delete(pid);if(pres.delete(pid))notify()};
+  const pubAll=()=>{const t=JSON.stringify({q:seq,p:mine});for(const o of pcs.values()){try{if(o.dc&&o.dc.readyState==='open')o.dc.send(t)}catch(e){}}for(const c of clients)pubTo(c)};
+  const drop=pid=>{heard.delete(pid);seen.delete(pid);closePc(pid);if(pres.delete(pid))notify()};
+  const incoming=(pid,txt)=>{let m;try{m=JSON.parse(txt)}catch(e){return}if(!m||typeof m!=='object'||!m.p||typeof m.p!=='object')return;
+   const q=+m.q||0;heard.set(pid,performance.now());if(q<=(seen.get(pid)||0))return;seen.set(pid,q);if(!pres.has(pid))setTimeout(()=>wantPc(pid),50);pres.set(pid,m.p);notify()};
+  /* Direct link (WebRTC data channel), signalled through the relays. Lowest-latency path when the two networks allow it;
+     the relays keep carrying everything as a backup, and whichever copy arrives first wins. */
+  const ICE=window.__ICE||[{urls:['stun:stun.l.google.com:19302','stun:stun1.l.google.com:19302']},{urls:'stun:stun.cloudflare.com:3478'}];
+  const pcs=new Map(),tried=new Map();
+  const sendSig=(to,m)=>{const t=JSON.stringify({...m,from:id,to});for(const c of clients){try{if(c.ready&&c.connected)c.publish(base+'s/'+to,t,{qos:0})}catch(e){}}};
+  const done=pc=>new Promise(res=>{if(pc.iceGatheringState==='complete')return res();const f=()=>{if(pc.iceGatheringState==='complete')res()};pc.addEventListener('icegatheringstatechange',f);setTimeout(res,2500)});
+  function closePc(pid){const o=pcs.get(pid);if(!o)return;pcs.delete(pid);try{o.dc&&o.dc.close()}catch(e){}try{o.pc.close()}catch(e){}notify()}
+  function mkPc(pid){closePc(pid);if(!window.RTCPeerConnection)return null;const pc=new RTCPeerConnection({iceServers:ICE}),o={pc,dc:null,sigId:''};pcs.set(pid,o);
+   const useDc=dc=>{o.dc=dc;dc.onopen=()=>{notify();try{dc.send(JSON.stringify({q:seq,p:mine}))}catch(e){}};dc.onclose=()=>{if(pcs.get(pid)===o)closePc(pid)};dc.onmessage=e=>{if(typeof e.data==='string')incoming(pid,e.data)}};
+   pc.ondatachannel=e=>useDc(e.channel);o.useDc=useDc;
+   pc.onconnectionstatechange=()=>{if(pc.connectionState==='failed'&&pcs.get(pid)===o)closePc(pid)};
+   setTimeout(()=>{if(pcs.get(pid)===o&&!(o.dc&&o.dc.readyState==='open'))closePc(pid)},20000);return o}
+  async function wantPc(pid){if(dead||!(id<pid)||pcs.has(pid)||!pres.has(pid))return;const now=performance.now();if(now-(tried.get(pid)||-1e9)<15000)return;tried.set(pid,now);
+   const o=mkPc(pid);if(!o)return;o.sigId=rid();o.useDc(o.pc.createDataChannel('g',{ordered:false,maxRetransmits:0}));
+   try{await o.pc.setLocalDescription(await o.pc.createOffer());await done(o.pc);if(pcs.get(pid)===o)sendSig(pid,{t:'offer',sid:o.sigId,sdp:o.pc.localDescription.sdp})}catch(e){closePc(pid)}}
+  async function signal(from,m){if(dead||typeof m.sdp!=='string')return;
+   if(m.t==='offer'&&from<id){const o=mkPc(from);if(!o)return;o.sigId=m.sid;
+    try{await o.pc.setRemoteDescription({type:'offer',sdp:m.sdp});await o.pc.setLocalDescription(await o.pc.createAnswer());await done(o.pc);
+     if(pcs.get(from)===o)sendSig(from,{t:'answer',sid:m.sid,sdp:o.pc.localDescription.sdp})}catch(e){closePc(from)}}
+   else if(m.t==='answer'){const o=pcs.get(from);if(!o||o.sigId!==m.sid||o.pc.signalingState!=='have-local-offer')return;try{await o.pc.setRemoteDescription({type:'answer',sdp:m.sdp})}catch(e){closePc(from)}}}
+  const dcOpen=pid=>{const o=pcs.get(pid);return!!(o&&o.dc&&o.dc.readyState==='open')};
   const to=setTimeout(()=>{if(!settled){settled=true;api.leave();reject({code:'no-relay'})}},14000);
   const clients=BROKERS.map(url=>{let c;try{c=mqtt.connect(url,{clientId:'kb_'+id+'_'+rid(),clean:true,keepalive:20,reconnectPeriod:2500,connectTimeout:9000,
      will:{topic:base+'x/'+id,payload:'1',qos:0,retain:false}})}catch(e){return{end(){},connected:false}}
-   c.on('connect',()=>{c.subscribe([base+'p/+',base+'x/+'],{qos:0},err=>{if(err||dead)return;c.ready=true;pubTo(c);
+   c.on('connect',()=>{c.subscribe([base+'p/+',base+'x/+',base+'s/'+id],{qos:0},err=>{if(err||dead)return;c.ready=true;pubTo(c);
     if(!settled){settled=true;clearTimeout(to);resolve(api)}})});
-   c.on('message',(t,buf)=>{if(dead||!t.startsWith(base))return;const rest=t.slice(base.length),k=rest.slice(0,2),pid=rest.slice(2);if(!pid||pid===id)return;
-    if(k==='x/'){drop(pid);return}if(k!=='p/')return;
-    let m;try{m=JSON.parse(buf.toString())}catch(e){return}if(!m||typeof m!=='object'||!m.p||typeof m.p!=='object')return;
-    const q=+m.q||0;heard.set(pid,performance.now());if(q<=(seen.get(pid)||0))return;seen.set(pid,q);pres.set(pid,m.p);notify()});
+   c.on('message',(t,buf)=>{if(dead||!t.startsWith(base))return;const rest=t.slice(base.length),k=rest.slice(0,2),pid=rest.slice(2);if(k==='s/'){let m;try{m=JSON.parse(buf.toString())}catch(e){return}if(m&&m.to===id&&typeof m.from==='string'&&m.from!==id)signal(m.from,m);return}
+    if(!pid||pid===id)return;
+    if(k==='x/'){drop(pid);return}
+    if(k!=='p/')return;incoming(pid,buf.toString())});
    c.on('error',()=>{});return c});
-  const beat=setInterval(()=>{if(dead)return;const now=performance.now();seq++;pubAll();for(const[pid,t]of heard)if(now-t>6000)drop(pid)},1000);
+  const beat=setInterval(()=>{if(dead)return;const now=performance.now();seq++;pubAll();for(const[pid,t]of heard)if(now-t>6000)drop(pid);for(const pid of pres.keys())wantPc(pid)},1000);
   const api={
    presence(part){if(dead)return Promise.resolve();Object.assign(mine,part||{});seq++;pubAll();return Promise.resolve()},
    peers(){const a=[{peer:id,sameTab:true,kind:'viewer',presence:mine}];for(const[pid,p]of pres)a.push({peer:pid,sameTab:false,kind:'viewer',presence:p});return a},
    onPeers(f){subs.add(f);return()=>subs.delete(f)},
-   online(){return clients.some(c=>c.connected)},
-   leave(){if(dead)return Promise.resolve();dead=true;clearInterval(beat);clearTimeout(to);subs.clear();
+   online(){return clients.some(c=>c.connected)||[...pcs.keys()].some(dcOpen)},
+   direct(){const ps=[...pres.keys()];return ps.length>0&&ps.every(dcOpen)},
+   leave(){if(dead)return Promise.resolve();dead=true;clearInterval(beat);clearTimeout(to);subs.clear();for(const pid of[...pcs.keys()])closePc(pid);
     for(const c of clients){try{if(c.connected)c.publish(base+'x/'+id,'1',{qos:0})}catch(e){}try{c.end(false)}catch(e){}}return Promise.resolve()}};
   })}}
 (async()=>{await 0;try{if(window.mqtt)room=relayRoom()}catch(e){room=null}
@@ -506,9 +530,9 @@ function resultLine(mw,mine){if(mw<0)return'Last match was a draw.';return mw===
 /* ---------- loop ---------- */
 function tick(){clk++;
  if(G.mode==='local'&&PLAY.includes(G.ph))simTick([padA,padB]);
- else if(G.mode==='host'&&R){readRemote();if(PLAY.includes(G.ph))simTick([padA,remPad]);else hostLobby();if(clk%2===0)R.presence({s:snap()}).catch(()=>{})}
+ else if(G.mode==='host'&&R){readRemote();if(PLAY.includes(G.ph))simTick([padA,remPad]);else hostLobby();if(clk%2===0||(R.direct&&R.direct()))R.presence({s:snap()}).catch(()=>{})}
  else if(netView()&&R){const hp=byRole('host');if(hp)applySnap(hp.presence.s);
-  for(const v of GV.F){if(!v||v.tx==null)continue;v.x+=(v.tx-v.x)*.5;v.z+=(v.tz-v.z)*.5;v.y+=(v.ty-v.y)*.6}
+  for(const v of GV.F){if(!v||v.tx==null)continue;v.x+=(v.tx-v.x)*.7;v.z+=(v.tz-v.z)*.7;v.y+=(v.ty-v.y)*.75}
   if(G.mode==='guest'){const i={h:padA.h,c:BTN.map(b=>padA.c[b])},k=JSON.stringify(i);if(k!==lastIn){lastIn=k;R.presence({in:i}).catch(()=>{})}}}
  if(clk%15===0)netTick();
  syncScreen()}
@@ -545,7 +569,7 @@ function show(w){previews.length=0;ov.hidden=w==='none';if(w==='none'){ov.innerH
  if(w==='lobby'){const spec=G.mode==='spec',host=G.mode==='host',link=SHARE_BASE?SHARE_BASE+'#fight-'+code:'';
   ov.innerHTML=`<div class="panel">${G.banner?`<div class="banner">${esc(G.banner)}</div>`:''}<div class="row" style="justify-content:space-between"><div><div class="note" style="text-align:left;margin:0">Match code</div><div class="code">${esc(code)}</div></div><button class="btn sm" id="bLeave">Leave</button></div>
   ${link?`<div class="share"><input type="text" id="iLink" readonly value="${esc(link)}" aria-label="Match link"><button class="btn sm hot" id="bCopy">Copy link</button></div>`:''}
-  <p class="note">${link?'Send this link to your friend.':'Your friend opens this page and joins with the code.'} No account needed: they just open it in a browser.</p>
+  <p class="note">${link?'Send this link to your friend.':'Your friend opens this page and joins with the code.'} No account needed: they just open it in a browser.</p><p class="note" id="nLink"></p>
   <div class="duo">${spec?slot('a','Player 1',0,0,false)+slot('b','Player 2',1,0,false):slot('a','You',0,me.ch,true)+slot('b','Your friend',1,0,false)}</div>
   <div class="row">${spec?'<p class="note">Two people are already playing. You are watching.</p>':'<button class="btn go" id="bReady">Ready</button>'}</div></div>`;
   $('bLeave').onclick=leave;if($('bCopy'))$('bCopy').onclick=()=>{const i=$('iLink');const done=()=>{$('bCopy').textContent='Copied!'};try{navigator.clipboard.writeText(i.value).then(done,()=>{i.select()})}catch(e){i.select()}};
@@ -564,6 +588,7 @@ function refresh(w){
  if(w==='menu'){const n=$('nNet');if(n&&!n.textContent)n.textContent=netNote;const b=$('bCreate');if(b)b.disabled=!room;return}
  const host=G.mode==='host',spec=G.mode==='spec',n=host?G.n:GV.n;
  const sa=$('sta'),sb=$('stb'),br=$('bReady');if(!sa)return;
+ {const nl=$('nLink');if(nl&&R&&R.direct)nl.textContent=others().length?(R.direct()?'Connection: direct link to your friend (fastest).':(window.RTCPeerConnection?'Connection: through the relay server. Trying a direct link…':'Connection: through the relay server.')):''}
  const desc=(p,ch)=>{if(!p)return'';const L=cleanLook(p.presence.lk,CH[ch].lk),nm=(L&&L.name)||CH[ch].name;return nm+(p.presence.rdy===n&&n?' · ready':' · picking')};
  if(spec){const h=byRole('host'),gu=byRole('guest');sa.textContent=h?desc(h,vch(h.presence.ch)):'';sb.textContent=gu?desc(gu,vch(gu.presence.ch)):'Waiting…';return}
  const opp=host?byRole('guest'):byRole('host');
